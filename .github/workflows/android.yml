@@ -1,0 +1,222 @@
+name: Build Ursus 2.0.0 for Android ARM64
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+      - master
+    paths:
+      - '**.zig'
+      - 'build.zig.zon'
+      - '.github/workflows/android.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  build-android-arm64:
+    name: Build Android ARM64 (NEON + Cortex-A76)
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install Zig 0.15.2
+        shell: bash
+        run: |
+          set -euo pipefail
+          ZIG_VERSION="0.15.2"
+          curl --fail --location --retry 3 --retry-all-errors \
+            "https://ziglang.org/download/${ZIG_VERSION}/zig-x86_64-linux-${ZIG_VERSION}.tar.xz" \
+            --output zig.tar.xz
+          tar -xJf zig.tar.xz
+          ZIG_DIR="${GITHUB_WORKSPACE}/zig-x86_64-linux-${ZIG_VERSION}"
+          test -x "${ZIG_DIR}/zig"
+          echo "${ZIG_DIR}" >> "${GITHUB_PATH}"
+          "${ZIG_DIR}/zig" version
+
+      - name: Install binary inspection and ARM64 emulation tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install --yes binutils-aarch64-linux-gnu qemu-user zip
+
+      - name: Download and validate the Ursus 2.0.0 NNUE
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p src/nets
+          curl --fail --location --retry 3 --retry-all-errors \
+            --connect-timeout 20 \
+            --output src/nets/Alkaid-1280.bin \
+            https://raw.githubusercontent.com/zchown/UrsusNets/main/Alkaid-1280.bin
+
+          test -s src/nets/Alkaid-1280.bin
+          NET_BYTES="$(stat -c '%s' src/nets/Alkaid-1280.bin)"
+          echo "Alkaid-1280.bin: ${NET_BYTES} bytes"
+
+          # The 2.0.0 NNUE layout in src/nnue.zig requires 31,659,040 bytes
+          # of network data; the extern struct may add up to 32 bytes of tail padding.
+          if [ "${NET_BYTES}" -lt 31659040 ] || [ "${NET_BYTES}" -gt 31659072 ]; then
+            echo "Unexpected Alkaid-1280.bin size for the Ursus 2.0.0 NNUE layout."
+            exit 1
+          fi
+
+          test -f src/nets/LICENSE-CC-BY-NC-ND-4.0.md
+          sha256sum src/nets/Alkaid-1280.bin
+
+      - name: Build portable Android ARM64 NEON binary
+        shell: bash
+        run: |
+          set -euo pipefail
+          zig build \
+            -Doptimize=ReleaseFast \
+            -Dtarget=aarch64-linux-musl \
+            -Dcpu=baseline \
+            --summary all
+
+          mkdir -p dist/neon
+          install -m 755 zig-out/bin/Ursus dist/neon/ursus-2.0.0-android-arm64-neon
+
+      - name: Build Android ARM64 Cortex-A76-tuned binary
+        shell: bash
+        run: |
+          set -euo pipefail
+          zig build \
+            -Doptimize=ReleaseFast \
+            -Dtarget=aarch64-linux-musl \
+            -Dcpu=cortex_a76 \
+            --summary all
+
+          mkdir -p dist/cortex-a76
+          install -m 755 zig-out/bin/Ursus dist/cortex-a76/ursus-2.0.0-android-arm64-cortex-a76
+
+      - name: Verify static Android ARM64 executables
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          for BIN in \
+            dist/neon/ursus-2.0.0-android-arm64-neon \
+            dist/cortex-a76/ursus-2.0.0-android-arm64-cortex-a76; do
+            echo "===== ${BIN} ====="
+            file "${BIN}"
+
+            HEADER="$(readelf -hW "${BIN}")"
+            PROGRAM_HEADERS="$(readelf -lW "${BIN}")"
+            DYNAMIC_SECTION="$(readelf -dW "${BIN}" 2>/dev/null || true)"
+
+            if ! grep -q 'Machine:.*AArch64' <<<"${HEADER}"; then
+              echo "Not an AArch64 executable: ${BIN}"
+              exit 1
+            fi
+            if grep -q 'Requesting program interpreter' <<<"${PROGRAM_HEADERS}"; then
+              echo "Unexpected dynamic interpreter in ${BIN}"
+              exit 1
+            fi
+            if grep -q '(NEEDED)' <<<"${DYNAMIC_SECTION}"; then
+              echo "Unexpected shared-library dependency in ${BIN}"
+              exit 1
+            fi
+
+            test -x "${BIN}"
+            echo "Static AArch64 executable verified."
+          done
+
+      - name: Inspect Cortex-A76 instructions
+        shell: bash
+        run: |
+          set -euo pipefail
+          BIN="dist/cortex-a76/ursus-2.0.0-android-arm64-cortex-a76"
+          aarch64-linux-gnu-objdump -d "${BIN}" > dist/cortex-a76/disassembly.txt
+
+          if grep -Eq '[[:space:]](s|u)dot[[:space:]]' dist/cortex-a76/disassembly.txt; then
+            echo "SDOT/UDOT instructions detected in the Cortex-A76 build."
+          else
+            echo "No SDOT/UDOT instruction was detected. The build remains a valid Cortex-A76-tuned binary; it will not be labelled as a verified DotProd build."
+          fi
+
+      - name: Run UCI smoke tests under QEMU
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          for BIN in \
+            dist/neon/ursus-2.0.0-android-arm64-neon \
+            dist/cortex-a76/ursus-2.0.0-android-arm64-cortex-a76; do
+            echo "===== UCI smoke test: ${BIN} ====="
+            OUTPUT="$(printf 'uci\nisready\nquit\n' | timeout 30s qemu-aarch64 -cpu max "${BIN}")"
+            printf '%s\n' "${OUTPUT}"
+            grep -q '^uciok$' <<<"${OUTPUT}"
+            grep -q '^readyok$' <<<"${OUTPUT}"
+          done
+
+      - name: Package NEON binary
+        shell: bash
+        run: |
+          set -euo pipefail
+          cp LICENSE dist/neon/ENGINE-LICENSE-AGPL-3.0.txt
+          cp src/nets/LICENSE-CC-BY-NC-ND-4.0.md dist/neon/NNUE-LICENSE-CC-BY-NC-ND-4.0.md
+          cat > dist/neon/BUILD-INFO.txt <<'INFO'
+          Ursus 2.0.0 - Android ARM64
+
+          Binary: ursus-2.0.0-android-arm64-neon
+          Target: aarch64-linux-musl
+          CPU target: baseline
+          Optimization: ReleaseFast
+          The NNUE is embedded in the executable; no separate network file is required.
+          INFO
+          sha256sum dist/neon/ursus-2.0.0-android-arm64-neon > dist/neon/SHA256SUMS
+          (cd dist/neon && zip -9 ../Ursus-2.0.0-Android-ARM64-NEON.zip \
+            ursus-2.0.0-android-arm64-neon \
+            ENGINE-LICENSE-AGPL-3.0.txt \
+            NNUE-LICENSE-CC-BY-NC-ND-4.0.md \
+            BUILD-INFO.txt \
+            SHA256SUMS)
+
+      - name: Package Cortex-A76-tuned binary
+        shell: bash
+        run: |
+          set -euo pipefail
+          cp LICENSE dist/cortex-a76/ENGINE-LICENSE-AGPL-3.0.txt
+          cp src/nets/LICENSE-CC-BY-NC-ND-4.0.md dist/cortex-a76/NNUE-LICENSE-CC-BY-NC-ND-4.0.md
+          cat > dist/cortex-a76/BUILD-INFO.txt <<'INFO'
+          Ursus 2.0.0 - Android ARM64
+
+          Binary: ursus-2.0.0-android-arm64-cortex-a76
+          Target: aarch64-linux-musl
+          CPU target: cortex_a76
+          Optimization: ReleaseFast
+          This is a Cortex-A76-tuned build. It is not labelled as DotProd unless
+          SDOT/UDOT instructions are confirmed in the CI disassembly.
+          The NNUE is embedded in the executable; no separate network file is required.
+          INFO
+          sha256sum dist/cortex-a76/ursus-2.0.0-android-arm64-cortex-a76 > dist/cortex-a76/SHA256SUMS
+          (cd dist/cortex-a76 && zip -9 ../Ursus-2.0.0-Android-ARM64-Cortex-A76.zip \
+            ursus-2.0.0-android-arm64-cortex-a76 \
+            ENGINE-LICENSE-AGPL-3.0.txt \
+            NNUE-LICENSE-CC-BY-NC-ND-4.0.md \
+            BUILD-INFO.txt \
+            SHA256SUMS)
+
+      - name: Upload Android ARM64 NEON artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Ursus-2.0.0-Android-ARM64-NEON
+          path: dist/Ursus-2.0.0-Android-ARM64-NEON.zip
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload Android ARM64 Cortex-A76 artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Ursus-2.0.0-Android-ARM64-Cortex-A76
+          path: dist/Ursus-2.0.0-Android-ARM64-Cortex-A76.zip
+          if-no-files-found: error
+          retention-days: 30
